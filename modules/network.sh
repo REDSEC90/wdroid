@@ -110,6 +110,7 @@ _fix_dnsmasq() {
 # Configura MASQUERADE + regras FORWARD para o container ter acesso irrestrito
 _fix_masquerade() {
     local net="${WAYDROID_GATEWAY%.*}.0/24"
+    local iface; iface="$(_host_wan_iface)"
 
     if command -v nft &>/dev/null; then
         # nftables: cria tabela/chain idempotentemente
@@ -173,7 +174,8 @@ _fix_container_ip() {
         sudo nsenter $ns -- ip route add default via "$WAYDROID_GATEWAY" dev eth0 table $t 2>/dev/null || true
     done
 
-    # DNS via resolv.conf dentro do namespace
+    # DNS: força servidores públicos (o resolv.conf gerado pelo NetworkManager do host
+    # aponta para 192.168.x.x que não é roteável de dentro do namespace Android)
     sudo nsenter $ns -- sh -c \
         'printf "nameserver 8.8.8.8\nnameserver 1.1.1.1\n" > /etc/resolv.conf' \
         2>/dev/null || true
@@ -190,8 +192,8 @@ _fix_container_ip() {
 # Fallback: conecta WiFi no Android usando credenciais do host ou SSID/senha configurados.
 # Usado quando NAT falha e o container precisa de acesso independente.
 _fix_wifi_fallback() {
-    local ssid="${WDROID_WIFI_SSID:-Weldes_5g}"
-    local pass="${WDROID_WIFI_PASS:-75469408}"
+    local ssid="${WDROID_WIFI_SSID:-LIMA}"
+    local pass="${WDROID_WIFI_PASS:-75469408We}"
 
     log "Tentando fallback via WiFi Android ($ssid)..."
 
@@ -229,8 +231,6 @@ EOF" 2>/dev/null || true
 }
 
 fix_network() {
-    warn "Aplicando correções de rede (modo agressivo)..."
-
     if ! check_network; then
         warn "Interface $WAYDROID_IFACE ausente. Reiniciando container..."
         restart_container
@@ -239,29 +239,42 @@ fix_network() {
 
     _enable_forwarding
     _fix_nft_forward
-    _fix_dnsmasq
-
-    log "Configurando NAT + FORWARD..."
     _fix_masquerade
 
-    # Se container sem IP, força reconexão DHCP via link bounce
-    if ! check_container_ip; then
-        log "Forçando DHCP no container Android..."
-        local pid; pid="$(_android_ns_pid)" && {
-            sudo nsenter --net="/proc/$pid/ns/net" -- ip link set eth0 down 2>/dev/null || true
-            sleep 0.3
-            sudo nsenter --net="/proc/$pid/ns/net" -- ip link set eth0 up 2>/dev/null || true
-            sleep 5
-        } || true
-    fi
+    local pid; pid="$(_android_ns_pid)" || { warn "Namespace Android não encontrado."; return 1; }
+    local ns="--net=/proc/$pid/ns/net"
 
-    # Se NAT ainda não funcionar depois de tudo, tenta WiFi
+    # Remove regra "unreachable" (priority 32000) injetada pelo netd do Android.
+    # Ela bloqueia todo tráfego sem fwmark antes da tabela main (32766),
+    # impedindo ping/DNS mesmo com rota default correta.
+    sudo nsenter $ns -- ip rule del priority 32000 2>/dev/null || true
+
+    # Popula tabelas de policy routing usadas pelo netd com rota default
+    for t in 97 98 99 1002; do
+        sudo nsenter $ns -- ip route add default via "$WAYDROID_GATEWAY" dev eth0 onlink table $t 2>/dev/null || true
+    done
+
+    # Garante rota default na tabela main
+    sudo nsenter $ns -- ip route add default via "$WAYDROID_GATEWAY" dev eth0 onlink 2>/dev/null || true
+
+    # DNS público (resolv.conf do host aponta para gateway local, inacessível do namespace)
+    sudo nsenter $ns -- sh -c \
+        'printf "nameserver 8.8.8.8\nnameserver 1.1.1.1\n" > /etc/resolv.conf' 2>/dev/null || true
+
+    # Se ainda sem conectividade: link bounce para forçar DHCP
     if ! network_is_online 2>/dev/null; then
-        warn "NAT não funcional — tentando fallback WiFi..."
-        _fix_wifi_fallback
+        log "Sem conexão após correções, tentando link bounce..."
+        sudo nsenter $ns -- ip link set eth0 down 2>/dev/null || true
+        sleep 0.5
+        sudo nsenter $ns -- ip link set eth0 up 2>/dev/null || true
+        sleep 4
+        sudo nsenter $ns -- ip rule del priority 32000 2>/dev/null || true
+        for t in 97 98 99 1002; do
+            sudo nsenter $ns -- ip route add default via "$WAYDROID_GATEWAY" dev eth0 onlink table $t 2>/dev/null || true
+        done
     fi
 
-    log "Rede configurada."
+    network_is_online 2>/dev/null && log "Rede configurada." || warn "Sem acesso à internet após correções."
 }
 network_is_online() {
     local pid; pid="$(_android_ns_pid)" || return 1
